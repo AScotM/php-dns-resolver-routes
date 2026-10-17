@@ -130,7 +130,7 @@ class DNSRecord {
                 }
                 return sprintf("%s\t%d\t%s", $typeStr, $ttlDisplay, $this->data);
             default:
-                return sprintf("%s\t%d\t%s", $typeStr, $ttlDisplay, $this->data);
+                return sprintf("%s\t%d\t%s", $typeStr, $ttlDisplay, is_array($this->data) ? json_encode($this->data) : $this->data);
         }
     }
 
@@ -188,6 +188,11 @@ class DNSCache {
         $entry = $this->cache[$key];
         $timestamp = $entry['timestamp'];
         $records = $entry['records'];
+        if (microtime(true) >= $entry['expires_at']) {
+            unset($this->cache[$key]);
+            $this->size--;
+            return null;
+        }
 
         $validRecords = [];
         $currentTime = microtime(true);
@@ -225,9 +230,17 @@ class DNSCache {
             $records = array_slice($records, 0, self::MAX_RECORDS_PER_KEY);
         }
 
+        $now = microtime(true);
+        $ttls = array_map(static fn(DNSRecord $r): int => $r->getRemainingTTL(), $records);
+        $minimumTtl = empty($ttls) ? 0 : min($ttls);
+        if ($minimumTtl <= 0) {
+            return;
+        }
+
         $this->cache[$key] = [
-            'timestamp' => microtime(true),
-            'access_time' => microtime(true),
+            'timestamp' => $now,
+            'expires_at' => $now + $minimumTtl,
+            'access_time' => $now,
             'records' => $records,
             'hits' => 0
         ];
@@ -291,7 +304,10 @@ class DNSResolver {
         ['8.8.8.8', 53],
         ['1.1.1.1', 53],
         ['9.9.9.9', 53],
-        ['208.67.222.222', 53]
+        ['208.67.222.222', 53],
+        ['2606:4700:4700::1111', 53],
+        ['2001:4860:4860::8888', 53],
+        ['2620:fe::fe', 53]
     ];
     const MAX_UDP_SIZE = 4096;
     const MAX_CNAME_REDIRECTS = 15;
@@ -740,6 +756,9 @@ class DNSResolver {
         }
 
         $rcode = $header['flags'] & 0xF;
+        if ($rcode === 3) {
+            throw new DNSNegativeResponseException('NXDOMAIN: domain does not exist');
+        }
         if ($rcode !== 0) {
             $errorCodes = [
                 0 => "NOERROR",
@@ -1033,7 +1052,8 @@ class DNSResolver {
         $queryType = DNSRecordType::A,
         ?array $server = null,
         bool $followCnames = true,
-        int $cnameDepth = 0
+        int $cnameDepth = 0,
+        array $visitedNames = []
     ): array {
         if ($cnameDepth > self::MAX_CNAME_REDIRECTS) {
             throw new RuntimeException(
@@ -1047,6 +1067,12 @@ class DNSResolver {
         if (!$this->isValidDomain($domain)) {
             throw new InvalidArgumentException("Invalid domain format: {$originalDomain}");
         }
+
+        $normalizedName = strtolower($domain === '' ? '.' : $domain);
+        if (isset($visitedNames[$normalizedName])) {
+            throw new DNSCnameLoopException("CNAME loop detected at {$domain}");
+        }
+        $visitedNames[$normalizedName] = true;
 
         if (is_array($queryType)) {
             $results = [];
@@ -1067,7 +1093,8 @@ class DNSResolver {
                         $qtInt,
                         $server,
                         $followCnames,
-                        $cnameDepth
+                        $cnameDepth,
+                        []
                     );
                     $results = array_merge($results, $typeResults);
                 } catch (Exception $e) {
@@ -1194,6 +1221,10 @@ class DNSResolver {
 
                             if (!empty($targetRecords)) {
                                 $finalRecords = array_values($targetRecords);
+                            } elseif ($queryType === DNSRecordType::CNAME && !empty($cnameRecords)) {
+                                $finalRecords = $cnameRecords;
+                            } elseif (!$followCnames && !empty($cnameRecords)) {
+                                $finalRecords = $cnameRecords;
                             } elseif ($followCnames && !empty($cnameRecords)) {
                                 $cnameRecord = reset($cnameRecords);
                                 $cnameTarget = $cnameRecord->data;
@@ -1215,7 +1246,8 @@ class DNSResolver {
                                     $queryType,
                                     $server ?? $currentServer,
                                     true,
-                                    $cnameDepth + 1
+                                    $cnameDepth + 1,
+                                    $visitedNames
                                 );
                                 $finalRecords = array_merge($cnameRecords, $resolvedTarget);
                             }
@@ -1240,10 +1272,13 @@ class DNSResolver {
                             return $finalRecords;
                         }
 
-                        $lastErrors[] =
-                            "{$currentServer[0]}:{$currentServer[1]} - " .
-                            "No matching answer records";
-                        break;
+                        throw new DNSNegativeResponseException(
+                            "NODATA: no matching {$queryType} records for {$domain}"
+                        );
+                    } catch (DNSCnameLoopException $e) {
+                        throw $e;
+                    } catch (DNSNegativeResponseException $e) {
+                        throw $e;
                     } catch (TruncatedResponseException $e) {
                         if (!$useTcp) {
                             if ($this->debug) {
@@ -1360,6 +1395,12 @@ class DNSResolver {
 }
 
 class TruncatedResponseException extends RuntimeException {
+}
+
+class DNSNegativeResponseException extends RuntimeException {
+}
+
+class DNSCnameLoopException extends RuntimeException {
 }
 
 function validateServerString(string $serverStr): array {
@@ -1569,8 +1610,15 @@ if (PHP_SAPI === 'cli') {
             $ipFamily = 'ipv4';
         }
         
+        if ($serverConfig !== null && $ipFamily !== null) {
+            $serverIsV6 = filter_var($serverConfig[0], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+            if (($ipFamily === 'ipv6') !== $serverIsV6) {
+                throw new InvalidArgumentException('Custom DNS server does not match requested IP family');
+            }
+        }
+
         $resolver = new DNSResolver(
-            dnsServers: null,
+            dnsServers: $serverConfig !== null ? [$serverConfig] : null,
             timeout: 3,
             retries: 3,
             useTcp: $useTcp,
