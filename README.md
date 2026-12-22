@@ -135,9 +135,7 @@ php tests/test_main.php
 The 30 regression cases use synthetic DNS packets and do not require Internet
 access. For live transport verification on a machine with PHP and network
 access, compare the ordinary CLI lookup and a forced TCP lookup for a known
-domain. Tests are supplied for local execution; PHP was unavailable in the
-environment where this release was prepared, so they have not been executed
-there.
+domain. 
 
 ## Protocol references
 
